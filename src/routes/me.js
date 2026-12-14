@@ -1,9 +1,11 @@
 import { Router } from "express";
 import { requireUser } from "../lib/auth.js";
-import { reframeIntention } from "../lib/claude.js";
+import { reframeIntention, writeWishAffirmation } from "../lib/claude.js";
+import { mapWishRow } from "../lib/companion.js";
 import { mapDailyIntentionRow, mapDailyOracleRow } from "../lib/daily.js";
 import { drawOracleCard } from "../lib/oracle-deck.js";
 import { mapRitualRow } from "../lib/rituals.js";
+import { crisisResponse, detectCrisis } from "../lib/safety.js";
 import { supabase } from "../lib/supabase.js";
 
 export const meRouter = Router();
@@ -151,6 +153,97 @@ meRouter.post("/daily-intention", requireUser, async (req, res, next) => {
       null,
     );
     res.status(201).json({ intention: mapDailyIntentionRow(saved ?? newRow), persisted: Boolean(saved) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Deseo desde el companion de Apple Watch ──
+// Como la Intención del día, pero el deseo llega con lo que la persona siente
+// y vuelve como afirmación en presente + un primer paso. Se guarda completo en
+// wishes (el ciclo que siguen los check-ins y "Tu mapa del deseo") y también en
+// daily_intentions, para que aparezca en el registro del perfil.
+// Si el texto muestra una crisis, no se reescribe: se deriva a ayuda humana.
+
+const FEELING_MAX_LENGTH = 40;
+
+meRouter.post("/wish", requireUser, async (req, res, next) => {
+  try {
+    const dateKey = `${req.body?.dateKey || ""}`.trim();
+    const wish = `${req.body?.wish || ""}`.trim().slice(0, MAX_INPUT_LENGTH);
+    const feelingNow = `${req.body?.feelingNow || ""}`.trim().slice(0, FEELING_MAX_LENGTH);
+    const feelingFuture = `${req.body?.feelingFuture || ""}`.trim().slice(0, FEELING_MAX_LENGTH);
+
+    if (!isValidDateKey(dateKey)) {
+      return res.status(400).json({ error: "Fecha inválida." });
+    }
+
+    if (!wish) {
+      return res.status(400).json({ error: "Contanos qué deseás." });
+    }
+
+    if (detectCrisis(wish)) {
+      return res.json(crisisResponse());
+    }
+
+    // Sin API key se usa el deseo tal cual y sin primer paso.
+    let result = { affirmation: wish, firstStep: "" };
+    if (process.env.ANTHROPIC_API_KEY) {
+      try {
+        result = await withTimeout(
+          writeWishAffirmation({ wish, feelingNow, feelingFuture }),
+          REFRAME_TIMEOUT_MS,
+          "Wish",
+        );
+      } catch (error) {
+        console.error("Wish affirmation failed:", error.message);
+        return res.status(502).json({ error: "No pudimos escribir tu deseo. Probá de nuevo." });
+      }
+    }
+
+    const newRow = {
+      user_id: req.user.id,
+      date_key: dateKey,
+      input_text: wish,
+      intention_text: result.affirmation || wish,
+    };
+    const wishRow = {
+      user_id: req.user.id,
+      date_key: dateKey,
+      wish_text: wish,
+      intention_text: newRow.intention_text,
+      first_step: result.firstStep || null,
+      feeling_now: feelingNow || null,
+      feeling_future: feelingFuture || null,
+    };
+    const [saved, savedWish] = await Promise.all([
+      tryDb(
+        "Wish intention save",
+        async () => {
+          const { data, error } = await supabase.from("daily_intentions").insert(newRow).select("*").single();
+          if (error) throw error;
+          return data;
+        },
+        null,
+      ),
+      tryDb(
+        "Wish save",
+        async () => {
+          const { data, error } = await supabase.from("wishes").insert(wishRow).select("*").single();
+          if (error) throw error;
+          return data;
+        },
+        null,
+      ),
+    ]);
+    res.status(201).json({
+      intention: mapDailyIntentionRow(saved ?? newRow),
+      wish: savedWish ? mapWishRow(savedWish) : null,
+      firstStep: result.firstStep,
+      feelingNow,
+      feelingFuture,
+      persisted: Boolean(saved && savedWish),
+    });
   } catch (error) {
     next(error);
   }

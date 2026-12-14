@@ -29,6 +29,8 @@ Express API for the Rituales app, ESM throughout (`"type": "module"`). Deployed 
 - `GET  /api/me/dashboard` — authenticated user's own rituals + favorites + likes received
 - `PATCH /api/me/profile` — update user's full name
 - `GET /POST /api/me/daily-intention` — "Intención del día": `POST` takes what the user wishes for today (`inputText`) and stores the `reframeIntention` output; can be requested many times per day (`GET` returns the latest); requires auth
+- `POST /api/me/wish` — Apple Watch companion: takes `wish`, `feelingNow`, `feelingFuture`, `dateKey`; returns a present-tense `intention` (`writeWishAffirmation`) plus `firstStep`, and saves it both in `wishes` (with feelings and step) and in `daily_intentions`. If `detectCrisis` (`src/lib/safety.js`) matches, it skips the AI and returns `{ crisis, message, resources }` with Argentine helplines; requires auth
+- Companion routes (`src/routes/companion.js`, also mounted at `/api/me`), all require auth: `GET /wishes`, `PATCH /wishes/:id` (status), `POST /wishes/:id/checkin` (`yes`/`notyet`/`changed`; `notyet` asks `shrinkStep` for a smaller step and stores it as the new `first_step`), `POST /signals` (one-tap signals: `body`, `reminder`, `insight_rejected`), `GET /map` ("Tu mapa del deseo"), `PATCH /companion` (`pauseInsights`, kept in `user_metadata`), `DELETE /data/:kind/:id` (per-row delete of wishes, check-ins, signals, intentions)
 - `GET /POST /api/me/daily-oracle` — "Oráculo del día": `POST` draws one of the 22 major arcana (no input, no AI); one per user per day; requires auth
 - `GET  /api/me/daily-records?from=&to=` — intentions + arcana per day in a date range (max 62 days), for the profile calendar; requires auth
 
@@ -50,6 +52,8 @@ Routes that need auth use `requireUser` middleware. Routes like `rituals/create`
 - `src/lib/speech.js`:
   - `applyPauseMarkers(script)` → converts `[P1]`/`[P2]`/`[P3]`/`[RESPIRA]` and `[PAUSA_*]` markers to ElevenLabs SSML `<break time="..." />` tags for meditation pacing
 
+`src/lib/companion.js` — `buildMap` shapes "Tu mapa del deseo" from raw rows (last 60 days): active wish, up to 3 insights from deterministic rules (most frequent feeling, three "todavía no" in a row, steps this week, weekday pattern, body state, repeated card), each citing its evidence; rejected insights (`insight_rejected` signals) are filtered by `key`. `buildProposal` returns exactly one next step. No AI and no lunar causality here by design. It is the internal "companion profile / CDP de deseos"; the UI never names the technology.
+
 `src/lib/oracle-deck.js` — the Oráculo del día deck: the 22 Rider-Waite major arcana (upright), each with number, name, keywords, `mirada` and `consejo` (team-written, no AI). `drawOracleCard` picks at random, skipping the user's last 7 cards. Card content lives only here; the DB stores just `card_id`, and `mapDailyOracleRow` in `src/lib/daily.js` joins it back. The illustrations live in the frontend (`rituales-app/src/app/components/arcana/ArcanaArt.tsx`), keyed by the same ids.
 
 `src/lib/session.js` — `buildGuidedSession(input, ritual)` builds the structured session plan with timed segments (intro, personalized, ambient, closing). The personalized script is the only segment sent to TTS.
@@ -70,9 +74,10 @@ Schema in `supabase/schema.sql`. Key tables:
 - `rituals` — main table, `user_id` nullable (anonymous rituals allowed)
 - `ritual_favorites` / `ritual_likes` — junction tables with unique constraint per user+ritual
 - `events` — analytics, `props` is JSONB
+- `wishes` / `wish_checkins` / `user_signals` — the companion loop: a wish with feelings, present-tense intention, `first_step` and `status` (`open` → `in_progress` → `fulfilled` | `released`); one row per check-in answer; one-tap signals with free `value` jsonb. RLS owner policies like the daily tables.
 - `daily_intentions` / `daily_oracle_cards` — `daily_intentions` allows many rows per day; `daily_oracle_cards` is unique per `(user_id, date_key)`. `date_key` is a `YYYY-MM-DD` string supplied by the client (the user's local day), not derived server-side. `POST /daily-oracle` is idempotent (returns the existing card with `created: false`); `POST /daily-intention` always inserts a new row. If the DB read/write fails they still return the result with `persisted: false` and log the error (`tryDb` in `src/routes/me.js`), so a missing table degrades to "not saved" instead of a broken feature. Rows are shaped by `mapDailyIntentionRow` / `mapDailyOracleRow` in `src/lib/daily.js`.
 
-**RLS**: Enabled only on `daily_intentions` and `daily_oracle_cards`; still pending on the other tables (see Supabase security alert). The backend uses the service role key, so RLS policies don't constrain these routes — ownership is enforced in the handlers by filtering on `req.user.id`.
+**RLS**: Enabled only on `daily_intentions`, `daily_oracle_cards`, `wishes`, `wish_checkins` and `user_signals`; still pending on the other tables (see Supabase security alert). The backend uses the service role key, so RLS policies don't constrain these routes — ownership is enforced in the handlers by filtering on `req.user.id`.
 
 ### Docs
 
